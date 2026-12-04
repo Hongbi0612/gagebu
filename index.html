@@ -882,9 +882,14 @@ function checkNudge() {
   const el = $("nudge"), m = local.meta;
   if (!el || S.firstRun || S.dbState !== "ok") { if (el) el.hidden = true; return; }
   if (S.fileHandle && !S.fileHandleOk) {
-    S.nudgeMode = "reconnect";
-    $("nudgeMsg").textContent = "PC 자동 백업이 잠시 멈췄어요. 브라우저를 다시 열면 한 번 허락이 필요해요.";
-    $("nudgeGo").textContent = "자동 백업 다시 켜기"; el.hidden = false; return;
+    // 멈춘 이유를 알면 이유와 '파일 다시 고르기'를, 모르면(허락만 풀림) '다시 켜기'를 보인다
+    const f = S.autoFail;
+    S.nudgeMode = f ? "repick" : "reconnect";
+    $("nudgeMsg").textContent = !f ? "PC 자동 백업이 잠시 멈췄어요. 브라우저를 다시 열면 한 번 허락이 필요해요."
+      : f === "blocked" ? "PC 자동 백업이 멈췄어요. 크롬에서 이 파일 쓰기가 막혀 있어요. 파일을 다시 고르거나, 주소창 왼쪽 아이콘 → 사이트 설정에서 '파일 수정'을 허용해 주세요."
+      : f === "missing" ? "PC 자동 백업이 멈췄어요. 백업 파일을 찾지 못했어요(옮겨졌거나 지워졌을 수 있어요). 저장할 파일을 다시 골라 주세요."
+      : "PC 자동 백업이 멈췄어요. 백업 파일에 저장하지 못했어요. 저장할 파일을 다시 골라 주세요.";
+    $("nudgeGo").textContent = f ? "파일 다시 고르기" : "자동 백업 다시 켜기"; el.hidden = false; return;
   }
   const p = pendingBackup(), days = m.lastBackupAt ? daysSince(m.lastBackupAt) : p.days;
   const snoozed = m.snoozeUntil && Date.now() < m.snoozeUntil;
@@ -914,27 +919,61 @@ const canAutoBackup = () => "showSaveFilePicker" in window;
 function idb() { return new Promise((res, rej) => { const r = indexedDB.open("tadak-gagebu", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
 async function idbGet(k) { const db = await idb(); return new Promise(res => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(null); }); }
 async function idbSet(k, v) { const db = await idb(); return new Promise(res => { const t = db.transaction("kv", "readwrite"); v == null ? t.objectStore("kv").delete(k) : t.objectStore("kv").put(v, k); t.oncomplete = () => res(); t.onerror = () => res(); }); }
+// 자동 백업이 멈춘 이유: null(브라우저를 다시 열어 허락만 필요) · "blocked"(크롬이 쓰기를 막음) · "missing"(파일을 찾지 못함) · "write"(그 밖의 쓰기 실패)
+const AUTO_FAIL_MSG = {
+  blocked: "크롬에서 이 파일 쓰기가 막혀 있어요",
+  missing: "백업 파일을 찾지 못했어요",
+  write: "백업 파일에 저장하지 못했어요",
+};
+const autoFailKind = e => e?.name === "NotFoundError" ? "missing" : (e?.name === "NotAllowedError" || e?.name === "SecurityError") ? "blocked" : "write";
 async function restoreAutoBackup() {
   if (!canAutoBackup()) return;
-  try { const h = await idbGet("backupHandle"); if (!h) return; S.fileHandle = h; S.fileHandleOk = (await h.queryPermission({mode:"readwrite"})) === "granted"; render(); checkNudge(); } catch (e) {}
-}
-async function connectAutoBackup() {
   try {
-    const h = await window.showSaveFilePicker({suggestedName:"tadak-gagebu-backup.json", types:[{description:"타닥 가계부 백업", accept:{"application/json":[".json"]}}]});
-    S.fileHandle = h; S.fileHandleOk = true; await idbSet("backupHandle", h); await writeAutoBackup(); toast("자동 백업을 켰어요", false);
-  } catch (e) { if (e?.name !== "AbortError") toast("자동 백업 파일을 연결하지 못했어요", false); }
-  render();
+    const h = await idbGet("backupHandle"); if (!h) return;
+    const p = await h.queryPermission({mode:"readwrite"});
+    S.fileHandle = h; S.fileHandleOk = p === "granted"; S.autoFail = p === "denied" ? "blocked" : null; render(); checkNudge();
+  } catch (e) {}
 }
-async function reconnectAutoBackup() {
-  try { S.fileHandleOk = (await S.fileHandle.requestPermission({mode:"readwrite"})) === "granted"; if (S.fileHandleOk) await writeAutoBackup(); } catch (e) {}
+// again=true: 멈춘 자동 백업을 새 파일로 다시 켤 때('파일 다시 고르기')
+async function connectAutoBackup(again) {
+  let h;
+  try {
+    h = await window.showSaveFilePicker({suggestedName:(again && S.fileHandle?.name) || "tadak-gagebu-backup.json", types:[{description:"타닥 가계부 백업", accept:{"application/json":[".json"]}}]});
+  } catch (e) {
+    if (e?.name === "AbortError") return;
+    // 버튼을 누른 순간이 지나 창을 못 연 경우: 알림·설정의 '파일 다시 고르기'로 다시 누르게 한다
+    if (again) { if (!S.autoFail) S.autoFail = "write"; toast(`${AUTO_FAIL_MSG[S.autoFail]}. '파일 다시 고르기'를 눌러 주세요`, false); }
+    else toast("자동 백업 파일을 연결하지 못했어요", false);
+    render(); checkNudge(); return;
+  }
+  S.fileHandle = h; S.fileHandleOk = true; S.autoFail = null; await idbSet("backupHandle", h);
+  if (await writeAutoBackup()) toast(again ? "자동 백업을 다시 켰어요" : "자동 백업을 켰어요", false);
+  else toast(`${AUTO_FAIL_MSG[S.autoFail]}. 다른 위치의 파일을 골라 주세요`, false);
   render(); checkNudge();
 }
-async function disconnectAutoBackup() { S.fileHandle = null; S.fileHandleOk = false; await idbSet("backupHandle", null); render(); checkNudge(); }
+async function reconnectAutoBackup() {
+  let p;
+  try { p = await S.fileHandle.requestPermission({mode:"readwrite"}); } catch (e) { p = "error"; }
+  if (p !== "granted") {
+    // 크롬이 창 없이 거절(사이트 설정 '차단')하거나 예외가 나면 이유와 '파일 다시 고르기'를 보여 준다
+    S.fileHandleOk = false; S.autoFail = "blocked";
+    toast(`${AUTO_FAIL_MSG.blocked}. '파일 다시 고르기'를 눌러 주세요`, false);
+    render(); checkNudge(); return;
+  }
+  S.fileHandleOk = true;
+  if (await writeAutoBackup()) { toast("자동 백업을 다시 켰어요", false); render(); checkNudge(); return; }
+  // 허락은 됐지만 쓰기 실패(파일이 옮겨지거나 지워짐 등): 바로 파일 고르기 창을 연다
+  if (S.autoFail === "blocked") { toast(`${AUTO_FAIL_MSG.blocked}. '파일 다시 고르기'를 눌러 주세요`, false); return; }
+  toast(`${AUTO_FAIL_MSG[S.autoFail]}. 저장할 파일을 다시 골라 주세요`, false);
+  return connectAutoBackup(true);
+}
+async function disconnectAutoBackup() { S.fileHandle = null; S.fileHandleOk = false; S.autoFail = null; await idbSet("backupHandle", null); render(); checkNudge(); }
 let autoTimer = null;
 function autoBackupSoon() { if (!S.fileHandle || !S.fileHandleOk) return; clearTimeout(autoTimer); autoTimer = setTimeout(writeAutoBackup, 1500); }
+// 성공하면 true. 실패하면 창은 띄우지 않고 이유만 남겨 알림·설정에 보인다 (기록은 건드리지 않는다)
 async function writeAutoBackup() {
-  try { const w = await S.fileHandle.createWritable(); await w.write(backupJson()); await w.close(); markBackedUp(); }
-  catch (e) { S.fileHandleOk = false; render(); checkNudge(); }
+  try { const w = await S.fileHandle.createWritable(); await w.write(backupJson()); await w.close(); S.autoFail = null; markBackedUp(); return true; }
+  catch (e) { S.fileHandleOk = false; S.autoFail = autoFailKind(e); render(); checkNudge(); return false; }
 }
 function setBanner(msg) { const b = $("banner"); b.textContent = msg; b.hidden = !msg; }
 
@@ -1224,7 +1263,7 @@ function gaugeHtml(t) {
     <div class="bar" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="식비 목표 사용률"><i style="width:${Math.min(100, pct)}%"></i></div><div class="meta"><span class="state">${state}</span><span>${CUR()}${yen(t.food)}</span></div></div>`;
 }
 const importBox = () => { if (!S.importData) return ""; const n = totalCount(), m = S.importData.entries.length, mo = Object.keys(S.importData.byKey).length;
-  return `<div class="edit" style="margin:0"><div>${n ? `<b>지금 ${n}건이 ${m}건으로 바뀌어요</b> (파일: ${mo}개월). 두 기록이 합쳐지지 않고 이 파일 내용으로 바뀌어요. 지금 기록은 이 기기에 따로 보관해 두니, 설정 → 백업의 '불러오기 전으로 되돌리기'로 되돌릴 수 있어요.` : `${m}건 · ${mo}개월을 가져와요.`}</div>
+  return `<div class="edit" style="margin:0"><div>${n ? `<b>지금 ${n}건이 ${m}건으로 바뀌어요</b> (파일: ${mo}개월). 두 기록이 합쳐지지 않고 이 파일 내용으로 바뀌어요. 지금 기록은 이 기기에 따로 보관해 두니, 설정 → 백업의 '불러오기 전으로 되돌리기'로 되돌릴 수 있어요.` : `${m}건 · ${mo}개월을 가져와요.`}</div>${n && canAutoBackup() && !S.fileHandleOk ? `<div class="note">자동 백업을 켜려는 거라면 취소하고 아래 '${!S.fileHandle ? "자동 백업 파일 고르기" : S.autoFail ? "파일 다시 고르기" : "자동 백업 다시 켜기"}'를 쓰세요. 불러오기는 지금 기록을 파일 내용으로 바꿔요.</div>` : ""}
   <div class="btns"><button class="btn danger armed" id="impGo">가져오기</button><button class="btn" id="impX">취소</button></div></div>`; };
 const DEFAULT_CAT_IDS = DEFAULT_CATS.map(c => c.id);
 function renderWelcome() {
@@ -1524,12 +1563,12 @@ function renderSettings() {
     <div class="btns" style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn primary" id="expJson">${useShare() ? "공유해서 백업" : "백업 파일 저장"}</button><button class="btn" id="impJson">백업 파일 불러오기</button><button class="btn" id="expCsv">CSV로 내보내기 (엑셀용)</button>${S.persisted ? "" : `<button class="btn" id="persist">저장소 보호 켜기</button>`}</div>
     <div class="err" id="bkErr" hidden></div>${importBox()}${bakBox()}
     ${canAutoBackup() ? `<div class="note" style="margin-top:4px"><b style="color:var(--ink)">자동 백업</b> · 파일 하나를 골라 두면 기록할 때마다 그 파일에 저장해요. iCloud·Google Drive 폴더에 두면 클라우드에도 보관돼요.</div>
-      <div class="btns" style="display:flex;gap:6px;flex-wrap:wrap">${!S.fileHandle ? `<button class="btn" id="autoOn">자동 백업 파일 고르기</button>` : S.fileHandleOk ? `<span class="note">연결됨: ${esc(S.fileHandle.name)}</span><button class="btn" id="autoOff">해제</button>` : `<span class="note">${esc(S.fileHandle.name)} · 다시 허용이 필요해요</span><button class="btn primary" id="autoRe">자동 백업 다시 켜기</button><button class="btn" id="autoOff">해제</button>`}</div>` : ""}
+      <div class="btns" style="display:flex;gap:6px;flex-wrap:wrap">${!S.fileHandle ? `<button class="btn" id="autoOn">자동 백업 파일 고르기</button>` : S.fileHandleOk ? `<span class="note">연결됨: ${esc(S.fileHandle.name)}</span><button class="btn" id="autoOff">해제</button>` : S.autoFail ? `<span class="note">${esc(S.fileHandle.name)} · ${AUTO_FAIL_MSG[S.autoFail]}</span><button class="btn primary" id="autoPick">파일 다시 고르기</button><button class="btn" id="autoOff">해제</button>` : `<span class="note">${esc(S.fileHandle.name)} · 다시 허용이 필요해요</span><button class="btn primary" id="autoRe">자동 백업 다시 켜기</button><button class="btn" id="autoOff">해제</button>`}</div>${S.autoFail === "blocked" ? `<div class="note">같은 파일을 계속 쓰려면 주소창 왼쪽 아이콘 → 사이트 설정에서 '파일 수정'을 허용한 뒤 새로고침하세요.</div>` : ""}` : ""}
   </div>`;
   right += `<div class="set-card"><h3>홈 화면에 추가</h3>${standalone ? `<div class="note">앱으로 설치되어 있어요.</div>` :
     ios ? `<div class="note">Safari 아래쪽 <b style="color:var(--ink)">공유 버튼 → 홈 화면에 추가</b>를 누르면 앱처럼 쓸 수 있어요. 아이폰은 홈 화면에 추가해야 기록이 더 오래 안전하게 보관돼요.</div>` :
     S.installPrompt ? `<div class="btns"><button class="btn primary" id="install">앱으로 설치</button></div>` : `<div class="note">브라우저 메뉴의 '앱 설치' 또는 '홈 화면에 추가'를 누르면 앱처럼 쓸 수 있어요.</div>`}</div>`;
-  right += `<div class="note" id="appVersion" style="text-align:center;margin-top:16px">버전 8 · 2026-10-27 · 23568a68</div>`;
+  right += `<div class="note" id="appVersion" style="text-align:center;margin-top:16px">버전 8 · 2026-12-04 · d6b19771</div>`;
   $("spread").innerHTML = page("left", left, "") + rings() + page("right", right, "");
 }
 const countCat = (id) => periodKeys().reduce((a,k) => a + entriesOf(k).filter(e => e.category === id).length, 0);
@@ -1728,7 +1767,7 @@ function bind() {
   $("onboard").addEventListener("click", welcomeClick);
   $("onboard").addEventListener("change", e => { if (e.target.id === "wDay") { S.welcome.day = Number(e.target.value); render(); } });
   $("onboard").addEventListener("input", e => { if (e.target.id === "wGoal") S.welcome.goal = e.target.value; });
-  $("nudgeGo").onclick = () => S.nudgeMode === "reconnect" ? reconnectAutoBackup() : backupNow();
+  $("nudgeGo").onclick = () => S.nudgeMode === "reconnect" ? reconnectAutoBackup() : S.nudgeMode === "repick" ? connectAutoBackup(true) : backupNow();
   $("nudgeLater").onclick = () => { local.meta.snoozeUntil = Date.now() + 2 * 864e5; saveMeta(); $("nudge").hidden = true; };
   addEventListener("beforeinstallprompt", e => { e.preventDefault(); S.installPrompt = e; if (S.view === "settings") render(); });
   if ("serviceWorker" in navigator && location.protocol.startsWith("http")) navigator.serviceWorker.register("sw.js").catch(() => {});
@@ -1809,6 +1848,7 @@ function settingsClick(e) {
   if (b.id === "persist") { askPersist().then(ok => { toast(ok ? "저장소 보호를 켰어요" : "이 브라우저는 저장소 보호를 허용하지 않았어요. 홈 화면에 추가하면 켜질 수 있어요", false); render(); }); return; }
   if (b.id === "autoOn") return connectAutoBackup();
   if (b.id === "autoRe") return reconnectAutoBackup();
+  if (b.id === "autoPick") return connectAutoBackup(true);
   if (b.id === "autoOff") return disconnectAutoBackup();
   if (b.id === "install" && S.installPrompt) { S.installPrompt.prompt(); S.installPrompt = null; return; }
   if (b.closest("#sSkin")) { saveSettings({calcSkin:b.dataset.v}, "계산기 스킨을 바꿨어요"); click(); }
